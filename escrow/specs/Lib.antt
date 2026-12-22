@@ -1,0 +1,159 @@
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.escrow.types use
+    AccountMismatch, Action, BalanceOverflow, Cancel, Cancelled, Completed, Deal, Deposit, Dispute, Disputed,
+    Error, Funded, Initialized, InsufficientFunds, InvalidAmount, InvalidTransition, Ledger,
+    MissingSignature, Release, Request, Status, UnauthorizedSigner, UnknownAccount
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, set
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+abbrev pub check : {A : Type 0} → Bool → Error → Result A Error → Result A Error
+check true _ rest = rest
+check false error _ = Err error
+
+abbrev pub then : {A B : Type 0} → Result A Error → (A → Result B Error) → Result B Error
+then (Ok value) rest = rest value
+then (Err error) _ = Err error
+
+abbrev pub paid_to : (signer authority to owner : ℕ) → Status → Result Status Error
+paid_to signer authority to owner next =
+    check (eqb signer authority) UnauthorizedSigner (check (eqb to owner) AccountMismatch (Ok next))
+
+abbrev pub after_deposit : Deal → (signer paid : ℕ) → Status → Result Status Error
+after_deposit deal signer paid Initialized =
+    check (eqb signer deal.buyer) UnauthorizedSigner (check (eqb paid deal.amount) InvalidAmount (Ok Funded))
+after_deposit _ _ _ Funded = Err InvalidTransition
+after_deposit _ _ _ Disputed = Err InvalidTransition
+after_deposit _ _ _ Completed = Err InvalidTransition
+after_deposit _ _ _ Cancelled = Err InvalidTransition
+
+abbrev pub after_release : Deal → (signer to : ℕ) → Status → Result Status Error
+after_release _ _ _ Initialized = Err InvalidTransition
+after_release deal signer to Funded = paid_to signer deal.buyer to deal.seller Completed
+after_release deal signer to Disputed = paid_to signer deal.arbiter to deal.seller Completed
+after_release _ _ _ Completed = Err InvalidTransition
+after_release _ _ _ Cancelled = Err InvalidTransition
+
+abbrev pub after_cancel : Deal → (signer to : ℕ) → Status → Result Status Error
+after_cancel deal signer to Initialized =
+    check (eqb signer deal.buyer || eqb signer deal.seller) UnauthorizedSigner
+      (check (eqb to deal.buyer) AccountMismatch (Ok Cancelled))
+after_cancel deal signer to Funded = paid_to signer deal.seller to deal.buyer Cancelled
+after_cancel deal signer to Disputed = paid_to signer deal.arbiter to deal.buyer Cancelled
+after_cancel _ _ _ Completed = Err InvalidTransition
+after_cancel _ _ _ Cancelled = Err InvalidTransition
+
+abbrev pub after_dispute : Deal → (signer : ℕ) → Status → Result Status Error
+after_dispute _ _ Initialized = Err InvalidTransition
+after_dispute deal signer Funded =
+    check (eqb signer deal.buyer || eqb signer deal.seller) UnauthorizedSigner (Ok Disputed)
+after_dispute _ _ Disputed = Err InvalidTransition
+after_dispute _ _ Completed = Err InvalidTransition
+after_dispute _ _ Cancelled = Err InvalidTransition
+
+abbrev pub decided : Deal → (signer : ℕ) → Action → Result Status Error
+decided deal signer (Deposit paid) = after_deposit deal signer paid deal.status
+decided deal signer (Release to) = after_release deal signer to deal.status
+decided deal signer (Cancel to) = after_cancel deal signer to deal.status
+decided deal signer Dispute = after_dispute deal signer deal.status
+
+abbrev pub debited : List ℕ → (account amount : ℕ) → Result (List ℕ) Error
+debited balances account amount = elim (get_elem? balances account) [
+  | none ↦ Err UnknownAccount
+  | some held ↦ cond (leb amount held) (Ok (set balances account (held - amount))) (Err InsufficientFunds)
+]
+
+abbrev pub credited : List ℕ → (account amount : ℕ) → Result (List ℕ) Error
+credited balances account amount = elim (get_elem? balances account) [
+  | none ↦ Err UnknownAccount
+  | some held ↦ cond (ltb (held + amount) (2 ^ 64)) (Ok (set balances account (held + amount))) (Err BalanceOverflow)
+]
+
+abbrev pub held : Status → ℕ → ℕ
+held Initialized _ = 0
+held Funded amount = amount
+held Disputed amount = amount
+held Completed _ = 0
+held Cancelled _ = 0
+
+abbrev pub moved : List ℕ → Deal → Status → Result (List ℕ) Error
+moved balances deal Initialized = Ok balances
+moved balances deal Funded = debited balances deal.buyer deal.amount
+moved balances deal Disputed = Ok balances
+moved balances deal Completed = credited balances deal.seller (held deal.status deal.amount)
+moved balances deal Cancelled = credited balances deal.buyer (held deal.status deal.amount)
+
+abbrev pub settled : Deal → Status → Deal
+settled deal status = record deal { status = status; vault = held status deal.amount }
+
+abbrev pub stepped : Ledger → Request → Result Ledger Error
+stepped ledger request =
+    check request.signed MissingSignature
+      (then (decided ledger.deal request.signer request.action) λ status.
+        then (moved ledger.balances ledger.deal status) λ balances.
+          Ok (record { balances = balances; deal = settled ledger.deal status }))
+
+abbrev pub kept : Ledger → Result Ledger Error → Ledger
+kept _ (Ok next) = next
+kept ledger (Err _) = ledger
+
+abbrev pub after : Ledger → Request → Ledger
+after ledger request = kept ledger (stepped ledger request)
+
+abbrev pub after_all : Ledger → List Request → Ledger
+after_all ledger [] = ledger
+after_all ledger (request ∷ rest) = after_all (after ledger request) rest
+
+abbrev pub edge : (before next : Status) → Bool
+edge Initialized Funded = true
+edge Initialized Cancelled = true
+edge Funded Disputed = true
+edge Funded Completed = true
+edge Funded Cancelled = true
+edge Disputed Completed = true
+edge Disputed Cancelled = true
+edge _ _ = false
+
+abbrev pub is_live : Status → Bool
+is_live Initialized = false
+is_live Funded = true
+is_live Disputed = true
+is_live Completed = false
+is_live Cancelled = false
+
+abbrev pub is_closed : Status → Bool
+is_closed Initialized = false
+is_closed Funded = false
+is_closed Disputed = false
+is_closed Completed = true
+is_closed Cancelled = true
+
+abbrev pub pays : (before next : Status) → ℕ
+pays before next = cond (is_live before && is_closed next) 1 0
+
+abbrev pub payouts : Ledger → List Request → ℕ
+payouts _ [] = 0
+payouts ledger (request ∷ rest) =
+    let next = after ledger request in pays ledger.deal.status next.deal.status + payouts next rest
+
+abbrev pub total : List ℕ → ℕ
+total [] = 0
+total (balance ∷ rest) = balance + total rest
+
+abbrev pub supply : Ledger → ℕ
+supply ledger = total ledger.balances + ledger.deal.vault
+
+abbrev pub Backed : Deal → Type 0
+Backed deal = deal.vault ≡ held deal.status deal.amount
+
+abbrev pub Distinct : Deal → Type 0
+Distinct deal = (deal.buyer ≢ deal.seller) × (deal.buyer ≢ deal.arbiter) × (deal.seller ≢ deal.arbiter)
+
+abbrev pub Applied : {State : Type 0} (before next : State) → Result (Unit {0}) Error → Result State Error → Type 0
+Applied _ next result (Ok expected) = (result ≡ Ok tt) × (next ≡ expected)
+Applied before next result (Err error) = (result ≡ Err error) × (next ≡ before)

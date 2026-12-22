@@ -1,0 +1,243 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌, ◌^◌
+from Rattle.escrow.specs use
+    Backed, after, after_all, after_cancel, after_deposit, after_dispute, after_release, check, credited, debited, decided, edge, held, kept, moved, pays, payouts, settled, stepped,
+    supply, then, total
+from Rattle.escrow.types use
+    Action, BalanceOverflow, Cancel, Cancelled, Completed, Deal, Deposit, Dispute, Disputed, Error, Funded, Initialized, InsufficientFunds, Ledger, MissingSignature,
+    Release, Request, Status, UnknownAccount
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.List use get_elem?, set
+from native.Bool use leb, ltb
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub total_after_set : (balances : List ℕ) (account old new : ℕ)
+    → get_elem? balances account ≡ some old
+    → total (set balances account new) + old ≡ total balances + new
+total_after_set [] _ _ _ found = grind
+total_after_set (balance ∷ rest) zero old new found = grind
+total_after_set (balance ∷ rest) (suc account) old new found =
+    omega (total_after_set rest account old new found)
+
+pub debit_takes : (balances : List ℕ) (account amount : ℕ) (left : List ℕ)
+    → debited balances account amount ≡ Ok left
+    → total left + amount ≡ total balances
+debit_takes balances account amount left done = by_entry (get_elem? balances account) refl done
+  where
+    by_entry : (entry : Option ℕ) → get_elem? balances account ≡ entry
+        → elim entry [
+            | none ↦ Err UnknownAccount
+            | some before ↦ cond (leb amount before) (Ok (set balances account (before - amount))) (Err InsufficientFunds)
+          ] ≡ Ok left
+        → total left + amount ≡ total balances
+    by_entry none _ failed = grind_qf
+    by_entry (some before) found done =
+        grind_qf (total_after_set balances account before (before - amount) found)
+
+pub credit_gives : (balances : List ℕ) (account amount : ℕ) (left : List ℕ)
+    → credited balances account amount ≡ Ok left
+    → total left ≡ total balances + amount
+credit_gives balances account amount left done = by_entry (get_elem? balances account) refl done
+  where
+    by_entry : (entry : Option ℕ) → get_elem? balances account ≡ entry
+        → elim entry [
+            | none ↦ Err UnknownAccount
+            | some before ↦ cond (ltb (before + amount) (2 ^ 64)) (Ok (set balances account (before + amount))) (Err BalanceOverflow)
+          ] ≡ Ok left
+        → total left ≡ total balances + amount
+    by_entry none _ failed = grind_qf
+    by_entry (some before) found done =
+        grind_qf (total_after_set balances account before (before + amount) found)
+
+mod _ (deal : Deal) (signer : ℕ) (status : Status) where
+  deposit_edge : (paid : ℕ) (now : Status) → after_deposit deal signer paid now ≡ Ok status → edge now status ≡ true
+  deposit_edge paid Initialized done = grind_qf
+  deposit_edge paid Funded done = grind_qf
+  deposit_edge paid Disputed done = grind_qf
+  deposit_edge paid Completed done = grind_qf
+  deposit_edge paid Cancelled done = grind_qf
+
+  release_edge : (to : ℕ) (now : Status) → after_release deal signer to now ≡ Ok status → edge now status ≡ true
+  release_edge to Initialized done = grind_qf
+  release_edge to Funded done = grind_qf
+  release_edge to Disputed done = grind_qf
+  release_edge to Completed done = grind_qf
+  release_edge to Cancelled done = grind_qf
+
+  cancel_edge : (to : ℕ) (now : Status) → after_cancel deal signer to now ≡ Ok status → edge now status ≡ true
+  cancel_edge to Initialized done = grind_qf
+  cancel_edge to Funded done = grind_qf
+  cancel_edge to Disputed done = grind_qf
+  cancel_edge to Completed done = grind_qf
+  cancel_edge to Cancelled done = grind_qf
+
+  dispute_edge : (now : Status) → after_dispute deal signer now ≡ Ok status → edge now status ≡ true
+  dispute_edge Initialized done = grind_qf
+  dispute_edge Funded done = grind_qf
+  dispute_edge Disputed done = grind_qf
+  dispute_edge Completed done = grind_qf
+  dispute_edge Cancelled done = grind_qf
+
+  pub follows_an_edge : (action : Action) → decided deal signer action ≡ Ok status → edge deal.status status ≡ true
+  follows_an_edge (Deposit paid) = deposit_edge paid deal.status
+  follows_an_edge (Release to) = release_edge to deal.status
+  follows_an_edge (Cancel to) = cancel_edge to deal.status
+  follows_an_edge Dispute = dispute_edge deal.status
+
+pub moves_conserve : (ledger : Ledger) (status : Status) (balances : List ℕ)
+    → edge ledger.deal.status status ≡ true
+    → moved ledger.balances ledger.deal status ≡ Ok balances
+    → total balances + held status ledger.deal.amount
+      ≡ total ledger.balances + held ledger.deal.status ledger.deal.amount
+moves_conserve ledger status balances = by_status ledger.deal.status status
+  where
+    deal : Status → Deal
+    deal now = record ledger.deal { status = now }
+    by_status : (now next : Status) → edge now next ≡ true
+        → moved ledger.balances (record ledger.deal { status = now }) next ≡ Ok balances
+        → total balances + held next ledger.deal.amount ≡ total ledger.balances + held now ledger.deal.amount
+    by_status Initialized Funded _ done = grind_qf (debit_takes ledger.balances ledger.deal.buyer ledger.deal.amount balances done)
+    by_status Initialized Cancelled _ done = grind_qf (credit_gives ledger.balances ledger.deal.buyer 0 balances done)
+    by_status Funded Disputed _ done = grind_qf
+    by_status Funded Completed _ done = grind_qf (credit_gives ledger.balances ledger.deal.seller ledger.deal.amount balances done)
+    by_status Funded Cancelled _ done = grind_qf (credit_gives ledger.balances ledger.deal.buyer ledger.deal.amount balances done)
+    by_status Disputed Completed _ done = grind_qf (credit_gives ledger.balances ledger.deal.seller ledger.deal.amount balances done)
+    by_status Disputed Cancelled _ done = grind_qf (credit_gives ledger.balances ledger.deal.buyer ledger.deal.amount balances done)
+    by_status _ _ no_edge _ = absurd (false≢true no_edge)
+
+abbrev pub Follows : (before next : Ledger) → Type 0
+Follows before next =
+    (edge before.deal.status next.deal.status ≡ true) × Backed next.deal × (supply next ≡ supply before)
+
+then_ok : {A B : Type 0} (first : Result A Error) (rest : A → Result B Error) (value : B)
+    → then first rest ≡ Ok value
+    → (middle : A) × (first ≡ Ok middle) × (rest middle ≡ Ok value)
+then_ok (Ok middle) rest value done = (middle, refl, done)
+then_ok (Err _) rest value done = absurd cc
+
+check_ok : {A : Type 0} (passes : Bool) (error : Error) (rest : Result A Error) (value : A)
+    → check passes error rest ≡ Ok value
+    → (passes ≡ true) × (rest ≡ Ok value)
+check_ok true _ _ _ done = (refl, done)
+check_ok false _ _ _ done = absurd cc
+
+pub a_step : (ledger next : Ledger) (request : Request)
+    → Backed ledger.deal
+    → stepped ledger request ≡ Ok next
+    → Follows ledger next
+a_step ledger next request backed done =
+    let accepted = (check_ok request.signed MissingSignature _ next done).1 in
+    let (status, is_decided, moving) = then_ok (decided ledger.deal request.signer request.action) _ next accepted in
+    let (balances, is_moved, built) = then_ok (moved ledger.balances ledger.deal status) _ next moving in
+    let expected : Ledger = record { balances = balances; deal = settled ledger.deal status } in
+    let is_edge = follows_an_edge ledger.deal request.signer status request.action is_decided in
+    let same : expected ≡ next = ap (kept ledger) built in
+    let conserved : supply expected ≡ supply ledger =
+      moves_conserve ledger status balances is_edge is_moved ∙ ap (total ledger.balances +◌) (sym backed) in
+    subst (Follows ledger) same (is_edge, refl, conserved)
+
+pub after_a_request : (ledger : Ledger) (request : Request)
+    → Backed ledger.deal
+    → (after ledger request ≡ ledger) ⊎ Follows ledger (after ledger request)
+after_a_request ledger request backed = by_result (stepped ledger request) refl
+  where
+    by_result : (result : Result Ledger Error) → stepped ledger request ≡ result
+        → (kept ledger result ≡ ledger) ⊎ Follows ledger (kept ledger result)
+    by_result (Ok next) done = inr (a_step ledger next request backed done)
+    by_result (Err _) _ = inl refl
+
+pub stays_backed : (ledger : Ledger) (request : Request) → Backed ledger.deal → Backed (after ledger request).deal
+stays_backed ledger request backed = elim (after_a_request ledger request backed) [
+  | inl same ↦ subst (λ it. Backed it.deal) (sym same) backed
+  | inr follows ↦ follows.1
+]
+
+pub supply_stays : (ledger : Ledger) (requests : List Request)
+    → Backed ledger.deal
+    → supply (after_all ledger requests) ≡ supply ledger
+supply_stays _ [] _ = refl
+supply_stays ledger (request ∷ rest) backed =
+    supply_stays (after ledger request) rest (stays_backed ledger request backed)
+    ∙ elim (after_a_request ledger request backed) [ inl same ↦ ap supply same | inr follows ↦ follows.2 ]
+
+abbrev pub open_deals : Status → ℕ
+open_deals Initialized = 1
+open_deals Funded = 1
+open_deals Disputed = 1
+open_deals Completed = 0
+open_deals Cancelled = 0
+
+paying_closes : (before next : Status) → edge before next ≡ true → pays before next + open_deals next ≤ open_deals before
+paying_closes before next is_edge = grind_qf
+
+staying_pays_nothing : (status : Status) → pays status status ≡ 0
+staying_pays_nothing status = grind_qf
+
+at_most_one_open : (status : Status) → open_deals status ≤ 1
+at_most_one_open status = grind_qf
+
+no_edge_from_closed : (before next : Status) → open_deals before ≡ 0 → edge before next ≡ true → ⊥
+no_edge_from_closed before next closed is_edge = grind_qf
+
+pub pays_at_most_once : (ledger : Ledger) (requests : List Request)
+    → Backed ledger.deal
+    → payouts ledger requests ≤ open_deals ledger.deal.status
+pays_at_most_once ledger [] _ = omega
+pays_at_most_once ledger (request ∷ rest) backed =
+    let later = pays_at_most_once (after ledger request) rest (stays_backed ledger request backed) in
+    elim (after_a_request ledger request backed) [
+      | inl same ↦ subst
+            (λ it. pays ledger.deal.status it.deal.status + payouts it rest ≤ open_deals ledger.deal.status)
+            (sym same)
+            (omega (pays_at_most_once ledger rest backed, staying_pays_nothing ledger.deal.status))
+      | inr follows ↦ omega (later, paying_closes ledger.deal.status (after ledger request).deal.status follows.0)
+    ]
+
+pub never_twice : (ledger : Ledger) (requests : List Request) → Backed ledger.deal → payouts ledger requests ≤ 1
+never_twice ledger requests backed =
+    omega (pays_at_most_once ledger requests backed, at_most_one_open ledger.deal.status)
+
+pub closed_is_final : (ledger : Ledger) (requests : List Request)
+    → Backed ledger.deal
+    → open_deals ledger.deal.status ≡ 0
+    → after_all ledger requests ≡ ledger
+closed_is_final _ [] _ _ = refl
+closed_is_final ledger (request ∷ rest) backed closed = elim (after_a_request ledger request backed) [
+  | inl same ↦ ap (λ it. after_all it rest) same ∙ closed_is_final ledger rest backed closed
+  | inr follows ↦ absurd (no_edge_from_closed ledger.deal.status (after ledger request).deal.status closed follows.0)
+]
+
+pub release_needs_authority : (deal : Deal) (signer to : ℕ)
+    → decided deal signer (Release to) ≡ Ok Completed
+    → (to ≡ deal.seller)
+      × (((deal.status ≡ Funded) × (signer ≡ deal.buyer)) ⊎ ((deal.status ≡ Disputed) × (signer ≡ deal.arbiter)))
+release_needs_authority deal signer to = by_status deal.status
+  where
+    by_status : (now : Status) → after_release deal signer to now ≡ Ok Completed
+        → (to ≡ deal.seller)
+          × (((now ≡ Funded) × (signer ≡ deal.buyer)) ⊎ ((now ≡ Disputed) × (signer ≡ deal.arbiter)))
+    by_status Funded done = (grind_qf, inl (refl, grind_qf))
+    by_status Disputed done = (grind_qf, inr (refl, grind_qf))
+    by_status Initialized done = absurd cc
+    by_status Completed done = absurd cc
+    by_status Cancelled done = absurd cc
+
+pub refund_needs_authority : (deal : Deal) (signer to : ℕ)
+    → decided deal signer (Cancel to) ≡ Ok Cancelled
+    → (to ≡ deal.buyer)
+      × (((deal.status ≡ Initialized) × ((signer ≡ deal.buyer) ⊎ (signer ≡ deal.seller)))
+        ⊎ (((deal.status ≡ Funded) × (signer ≡ deal.seller)) ⊎ ((deal.status ≡ Disputed) × (signer ≡ deal.arbiter))))
+refund_needs_authority deal signer to = by_status deal.status
+  where
+    by_status : (now : Status) → after_cancel deal signer to now ≡ Ok Cancelled
+        → (to ≡ deal.buyer)
+          × (((now ≡ Initialized) × ((signer ≡ deal.buyer) ⊎ (signer ≡ deal.seller)))
+            ⊎ (((now ≡ Funded) × (signer ≡ deal.seller)) ⊎ ((now ≡ Disputed) × (signer ≡ deal.arbiter))))
+    by_status Initialized done = (grind_qf, inl (refl, grind))
+    by_status Funded done = (grind_qf, inr (inl (refl, grind_qf)))
+    by_status Disputed done = (grind_qf, inr (inr (refl, grind_qf)))
+    by_status Completed done = absurd cc
+    by_status Cancelled done = absurd cc

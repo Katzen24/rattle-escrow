@@ -1,0 +1,43 @@
+from Prim.Native.Nat use ℕ
+from std.List use List
+from std.Bool use Bool
+
+pub data Status : Type 0 where
+  Initialized : Status
+  Funded : Status
+  Disputed : Status
+  Completed : Status
+  Cancelled : Status
+
+pub data Action : Type 0 where
+  Deposit : ℕ → Action
+  Release : ℕ → Action
+  Cancel : ℕ → Action
+  Dispute : Action
+
+pub data Error : Type 0 where
+  MissingSignature : Error
+  InvalidTransition : Error
+  UnauthorizedSigner : Error
+  InvalidAmount : Error
+  AccountMismatch : Error
+  UnknownAccount : Error
+  InsufficientFunds : Error
+  BalanceOverflow : Error
+
+pub record Deal : Type 0 where
+  pub buyer : ℕ
+  pub seller : ℕ
+  pub arbiter : ℕ
+  pub amount : ℕ
+  pub vault : ℕ
+  pub status : Status
+
+pub record Ledger : Type 0 where
+  pub balances : List ℕ
+  pub deal : Deal
+
+pub record Request : Type 0 where
+  pub signer : ℕ
+  pub signed : Bool
+  pub action : Action

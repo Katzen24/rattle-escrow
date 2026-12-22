@@ -1,0 +1,159 @@
+#![dialect(Rust)]
+
+use escrow::{Action, Deal, Error, Ledger, Request, Status, execute, open};
+
+const BUYER: usize = 0;
+const SELLER: usize = 1;
+const ARBITER: usize = 2;
+const OUTSIDER: usize = 3;
+const PRICE: u64 = 2_500;
+
+struct Tally {
+    accepted: u32,
+    rejected: u32,
+    changed_by_rejection: u32,
+    supply_kept: bool,
+}
+
+fn signed(signer: usize, action: Action) -> Request {
+    Request { signer, signed: true, action }
+}
+
+fn unsigned(signer: usize, action: Action) -> Request {
+    Request { signer, signed: false, action }
+}
+
+fn new_ledger() -> Ledger {
+    let Some(deal) = open(BUYER, SELLER, ARBITER, PRICE) else {
+        panic!("the three parties are distinct");
+    };
+    let mut balances = Vec::new();
+    balances.push(10_000);
+    balances.push(500);
+    balances.push(0);
+    balances.push(1_000);
+    Ledger { balances, deal }
+}
+
+fn status_name(status: Status) -> &'static str {
+    match status {
+        Status::Initialized => "Initialized",
+        Status::Funded => "Funded",
+        Status::Disputed => "Disputed",
+        Status::Completed => "Completed",
+        Status::Cancelled => "Cancelled",
+    }
+}
+
+fn error_name(error: Error) -> &'static str {
+    match error {
+        Error::MissingSignature => "MissingSignature",
+        Error::InvalidTransition => "InvalidTransition",
+        Error::UnauthorizedSigner => "UnauthorizedSigner",
+        Error::InvalidAmount => "InvalidAmount",
+        Error::AccountMismatch => "AccountMismatch",
+        Error::UnknownAccount => "UnknownAccount",
+        Error::InsufficientFunds => "InsufficientFunds",
+        Error::BalanceOverflow => "BalanceOverflow",
+    }
+}
+
+fn supply(ledger: &Ledger) -> u64 {
+    let mut sum = ledger.deal.vault;
+    for &balance in &ledger.balances {
+        sum += balance;
+    }
+    sum
+}
+
+fn heading(title: &str) {
+    println!("\n{title}");
+    println!(
+        "  {:<46} {:<20} {:<12} {:>7} {:>7} {:>7} {:>8}",
+        "request", "result", "status", "buyer", "seller", "vault", "outsider"
+    );
+}
+
+fn row(ledger: &Ledger, label: &str, result: &str) {
+    println!(
+        "  {:<46} {:<20} {:<12} {:>7} {:>7} {:>7} {:>8}",
+        label,
+        result,
+        status_name(ledger.deal.status),
+        ledger.balances[BUYER],
+        ledger.balances[SELLER],
+        ledger.deal.vault,
+        ledger.balances[OUTSIDER]
+    );
+}
+
+fn is_same(left: &Deal, right: &Deal) -> bool {
+    status_name(left.status) == status_name(right.status) && left.vault == right.vault
+}
+
+fn send(ledger: &mut Ledger, tally: &mut Tally, label: &str, request: Request) {
+    let deal = ledger.deal;
+    let balances = ledger.balances.clone();
+    let before = supply(ledger);
+    match execute(ledger, request) {
+        Ok(()) => {
+            tally.accepted += 1;
+            row(ledger, label, "ok");
+        }
+        Err(error) => {
+            tally.rejected += 1;
+            if !is_same(&deal, &ledger.deal) || balances != ledger.balances {
+                tally.changed_by_rejection += 1;
+            }
+            row(ledger, label, error_name(error));
+        }
+    }
+    if supply(ledger) != before {
+        tally.supply_kept = false;
+    }
+}
+
+fn delivery(tally: &mut Tally) {
+    let mut ledger = new_ledger();
+    heading("Deal 1: the buyer pays the seller after delivery");
+    row(&ledger, "start", "");
+    send(&mut ledger, tally, "buyer deposits 2500", signed(BUYER, Action::Deposit(PRICE)));
+    send(&mut ledger, tally, "buyer releases to the seller", signed(BUYER, Action::Release(SELLER)));
+}
+
+fn attacks(tally: &mut Tally) {
+    let mut ledger = new_ledger();
+    heading("Deal 2: attacks on an escrow that holds 2500");
+    send(&mut ledger, tally, "buyer deposits 2499", signed(BUYER, Action::Deposit(PRICE - 1)));
+    send(&mut ledger, tally, "buyer deposits 2500", signed(BUYER, Action::Deposit(PRICE)));
+    send(&mut ledger, tally, "outsider releases to itself", signed(OUTSIDER, Action::Release(OUTSIDER)));
+    send(&mut ledger, tally, "buyer's key without its signature", unsigned(BUYER, Action::Release(OUTSIDER)));
+    send(&mut ledger, tally, "buyer signs, outsider as destination", signed(BUYER, Action::Release(OUTSIDER)));
+    send(&mut ledger, tally, "seller releases to itself", signed(SELLER, Action::Release(SELLER)));
+    send(&mut ledger, tally, "arbiter releases without a dispute", signed(ARBITER, Action::Release(SELLER)));
+    send(&mut ledger, tally, "buyer cancels alone", signed(BUYER, Action::Cancel(BUYER)));
+    send(&mut ledger, tally, "buyer deposits a second time", signed(BUYER, Action::Deposit(PRICE)));
+    send(&mut ledger, tally, "buyer releases to the seller", signed(BUYER, Action::Release(SELLER)));
+    send(&mut ledger, tally, "buyer releases a second time", signed(BUYER, Action::Release(SELLER)));
+    send(&mut ledger, tally, "arbiter refunds after the release", signed(ARBITER, Action::Cancel(BUYER)));
+}
+
+fn dispute(tally: &mut Tally) {
+    let mut ledger = new_ledger();
+    heading("Deal 3: the seller disputes and the arbiter refunds");
+    send(&mut ledger, tally, "buyer deposits 2500", signed(BUYER, Action::Deposit(PRICE)));
+    send(&mut ledger, tally, "seller raises a dispute", signed(SELLER, Action::Dispute));
+    send(&mut ledger, tally, "buyer releases during the dispute", signed(BUYER, Action::Release(SELLER)));
+    send(&mut ledger, tally, "arbiter refunds the buyer", signed(ARBITER, Action::Cancel(BUYER)));
+}
+
+pub fn run() -> u8 {
+    let mut tally = Tally { accepted: 0, rejected: 0, changed_by_rejection: 0, supply_kept: true };
+    delivery(&mut tally);
+    attacks(&mut tally);
+    dispute(&mut tally);
+    println!("\naccepted {}, rejected {}", tally.accepted, tally.rejected);
+    println!("rejected requests that changed the ledger: {}", tally.changed_by_rejection);
+    println!("total supply constant: {}", if tally.supply_kept { "yes" } else { "no" });
+    if tally.supply_kept && tally.changed_by_rejection == 0 { 0 } else { 1 }
+}

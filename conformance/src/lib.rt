@@ -1,0 +1,101 @@
+#![dialect(Rust)]
+
+use escrow::{Action, Deal, Error, Ledger, Request, Status, execute, held};
+
+const PRICE: u64 = 40;
+
+fn status_name(status: Status) -> &'static str {
+    match status {
+        Status::Initialized => "Initialized",
+        Status::Funded => "Funded",
+        Status::Disputed => "Disputed",
+        Status::Completed => "Completed",
+        Status::Cancelled => "Cancelled",
+    }
+}
+
+fn error_name(error: Error) -> &'static str {
+    match error {
+        Error::MissingSignature => "MissingSignature",
+        Error::InvalidTransition => "InvalidTransition",
+        Error::UnauthorizedSigner => "UnauthorizedSigner",
+        Error::InvalidAmount => "InvalidAmount",
+        Error::AccountMismatch => "AccountMismatch",
+        Error::UnknownAccount => "UnknownAccount",
+        Error::InsufficientFunds => "InsufficientFunds",
+        Error::BalanceOverflow => "BalanceOverflow",
+    }
+}
+
+fn ledger_with(status: Status, balances: [u64; 4]) -> Ledger {
+    let mut accounts = Vec::new();
+    for balance in balances {
+        accounts.push(balance);
+    }
+    let deal = Deal { buyer: 0, seller: 1, arbiter: 2, amount: PRICE, vault: held(status, PRICE), status };
+    Ledger { balances: accounts, deal }
+}
+
+fn print_action(action: Action) {
+    match action {
+        Action::Deposit(paid) => print!("(Deposit {paid})"),
+        Action::Release(to) => print!("(Release {to})"),
+        Action::Cancel(to) => print!("(Cancel {to})"),
+        Action::Dispute => print!("Dispute"),
+    }
+}
+
+fn print_ledger(ledger: &Ledger) {
+    print!(
+        "(ledger {} {} {} {} {} {})",
+        ledger.balances[0],
+        ledger.balances[1],
+        ledger.balances[2],
+        ledger.balances[3],
+        ledger.deal.vault,
+        status_name(ledger.deal.status)
+    );
+}
+
+fn print_case(status: Status, balances: [u64; 4], request: Request) {
+    let mut ledger = ledger_with(status, balances);
+    print!("  row ");
+    print_ledger(&ledger);
+    print!(" (request {} {} ", request.signer, if request.signed { "true" } else { "false" });
+    print_action(request.action);
+    print!(") ");
+    match execute(&mut ledger, request) {
+        Ok(()) => print!("accepted "),
+        Err(error) => print!("(rejected {}) ", error_name(error)),
+    }
+    print_ledger(&ledger);
+    println!(" ∷");
+}
+
+pub fn run() -> u8 {
+    let statuses =
+        [Status::Initialized, Status::Funded, Status::Disputed, Status::Completed, Status::Cancelled];
+    let ledgers = [[100, 5, 0, 7], [39, 18_446_744_073_709_551_576, 0, 7], [18_446_744_073_709_551_600, 0, 0, 0]];
+    for status in statuses {
+        for balances in ledgers {
+            for signer in 0..5 {
+                for signed in [true, false] {
+                    for action in [
+                        Action::Deposit(PRICE),
+                        Action::Deposit(PRICE - 1),
+                        Action::Release(0),
+                        Action::Release(1),
+                        Action::Release(3),
+                        Action::Cancel(0),
+                        Action::Cancel(1),
+                        Action::Cancel(9),
+                        Action::Dispute,
+                    ] {
+                        print_case(status, balances, Request { signer, signed, action });
+                    }
+                }
+            }
+        }
+    }
+    0
+}

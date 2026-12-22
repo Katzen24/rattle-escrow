@@ -1,0 +1,16 @@
+#![dialect(Rust)]
+
+use std::env;
+
+fn main() -> u8 {
+    let mode = env::args().nth(1);
+    match mode.as_deref() {
+        None | Some("walkthrough") => walkthrough::run(),
+        Some("test") => selftest::run(),
+        Some("conformance") => conformance::run(),
+        Some(_) => {
+            println!("usage: rattle-escrow [walkthrough | test | conformance]");
+            2
+        }
+    }
+}

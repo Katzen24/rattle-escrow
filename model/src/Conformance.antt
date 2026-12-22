@@ -1,0 +1,40 @@
+from Prim.Native.Nat use ℕ
+from Rattle.escrow.specs use kept, stepped
+from Rattle.escrow.types use Action, Error, Ledger, Request, Status
+from RattleGenerated.Prelude use Err, Ok, Result
+from std.Bool use Bool
+from std.List use [], ◌∷◌
+from std.Option use Option, none, some
+
+pub record Row : Type 0 where
+  pub before : Ledger
+  pub request : Request
+  pub answer : Option Error
+  pub after : Ledger
+
+abbrev pub ledger : (buyer seller arbiter outsider vault : ℕ) → Status → Ledger
+ledger buyer seller arbiter outsider vault status = record {
+  balances = [ buyer, seller, arbiter, outsider ];
+  deal = record { buyer = 0; seller = 1; arbiter = 2; amount = 40; vault = vault; status = status };
+}
+
+abbrev pub request : ℕ → Bool → Action → Request
+request signer signed action = record { signer = signer; signed = signed; action = action }
+
+abbrev pub accepted : Option Error
+accepted = none
+
+abbrev pub rejected : Error → Option Error
+rejected = some
+
+abbrev pub row : Ledger → Request → Option Error → Ledger → Row
+row before request answer after = record { before = before; request = request; answer = answer; after = after }
+
+abbrev pub answered : Result Ledger Error → Option Error
+answered (Ok _) = none
+answered (Err error) = some error
+
+abbrev pub predicted : Row → Row
+predicted it =
+    let result = stepped it.before it.request in
+    record it { answer = answered result; after = kept it.before result }

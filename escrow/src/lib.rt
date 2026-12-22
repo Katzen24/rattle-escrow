@@ -1,0 +1,284 @@
+#![targets("x86_64-linux")]
+#![total]
+
+#[derive(Clone, Copy)]
+pub enum Status {
+    Initialized,
+    Funded,
+    Disputed,
+    Completed,
+    Cancelled,
+}
+
+#[derive(Clone, Copy)]
+pub enum Action {
+    Deposit(u64),
+    Release(usize),
+    Cancel(usize),
+    Dispute,
+}
+
+#[derive(Clone, Copy)]
+pub enum Error {
+    MissingSignature,
+    InvalidTransition,
+    UnauthorizedSigner,
+    InvalidAmount,
+    AccountMismatch,
+    UnknownAccount,
+    InsufficientFunds,
+    BalanceOverflow,
+}
+
+#[derive(Clone, Copy)]
+pub struct Deal {
+    pub buyer: usize,
+    pub seller: usize,
+    pub arbiter: usize,
+    pub amount: u64,
+    pub vault: u64,
+    pub status: Status,
+}
+
+#[derive(Clone, Copy)]
+pub struct Request {
+    pub signer: usize,
+    pub signed: bool,
+    pub action: Action,
+}
+
+#[derive(Drop)]
+pub struct Ledger {
+    pub balances: Vec<u64>,
+    pub deal: Deal,
+}
+
+fn after_deposit(deal: Deal, signer: usize, paid: u64) -> Result<Status, Error>
+    ensures { result ≡ specs.after_deposit deal signer paid deal.status }
+{
+    match deal.status {
+        Status::Initialized => {
+            if signer != deal.buyer {
+                Err(Error::UnauthorizedSigner)
+            } else if paid != deal.amount {
+                Err(Error::InvalidAmount)
+            } else {
+                Ok(Status::Funded)
+            }
+        }
+        Status::Funded => Err(Error::InvalidTransition),
+        Status::Disputed => Err(Error::InvalidTransition),
+        Status::Completed => Err(Error::InvalidTransition),
+        Status::Cancelled => Err(Error::InvalidTransition),
+    }
+}
+
+fn paid_to(signed_by: usize, authority: usize, to: usize, owner: usize, next: Status) -> Result<Status, Error>
+    ensures { result ≡ specs.paid_to signed_by authority to owner next }
+{
+    if signed_by != authority {
+        Err(Error::UnauthorizedSigner)
+    } else if to != owner {
+        Err(Error::AccountMismatch)
+    } else {
+        Ok(next)
+    }
+}
+
+fn after_release(deal: Deal, signer: usize, to: usize) -> Result<Status, Error>
+    ensures { result ≡ specs.after_release deal signer to deal.status }
+{
+    match deal.status {
+        Status::Initialized => Err(Error::InvalidTransition),
+        Status::Funded => paid_to(signer, deal.buyer, to, deal.seller, Status::Completed),
+        Status::Disputed => paid_to(signer, deal.arbiter, to, deal.seller, Status::Completed),
+        Status::Completed => Err(Error::InvalidTransition),
+        Status::Cancelled => Err(Error::InvalidTransition),
+    }
+}
+
+fn after_cancel(deal: Deal, signer: usize, to: usize) -> Result<Status, Error>
+    ensures { result ≡ specs.after_cancel deal signer to deal.status }
+{
+    match deal.status {
+        Status::Initialized => {
+            if signer == deal.buyer {
+                paid_to(signer, deal.buyer, to, deal.buyer, Status::Cancelled)
+            } else {
+                paid_to(signer, deal.seller, to, deal.buyer, Status::Cancelled)
+            }
+        }
+        Status::Funded => paid_to(signer, deal.seller, to, deal.buyer, Status::Cancelled),
+        Status::Disputed => paid_to(signer, deal.arbiter, to, deal.buyer, Status::Cancelled),
+        Status::Completed => Err(Error::InvalidTransition),
+        Status::Cancelled => Err(Error::InvalidTransition),
+    }
+}
+
+fn after_dispute(deal: Deal, signer: usize) -> Result<Status, Error>
+    ensures { result ≡ specs.after_dispute deal signer deal.status }
+{
+    match deal.status {
+        Status::Initialized => Err(Error::InvalidTransition),
+        Status::Funded => {
+            if signer == deal.buyer {
+                Ok(Status::Disputed)
+            } else if signer == deal.seller {
+                Ok(Status::Disputed)
+            } else {
+                Err(Error::UnauthorizedSigner)
+            }
+        }
+        Status::Disputed => Err(Error::InvalidTransition),
+        Status::Completed => Err(Error::InvalidTransition),
+        Status::Cancelled => Err(Error::InvalidTransition),
+    }
+}
+
+pub fn decide(deal: Deal, signer: usize, action: Action) -> Result<Status, Error>
+    ensures { result ≡ specs.decided deal signer action }
+{
+    match action {
+        Action::Deposit(paid) => after_deposit(deal, signer, paid),
+        Action::Release(to) => after_release(deal, signer, to),
+        Action::Cancel(to) => after_cancel(deal, signer, to),
+        Action::Dispute => after_dispute(deal, signer),
+    }
+}
+
+fn debit(balances: &mut Vec<u64>, account: usize, amount: u64) -> Result<(), Error>
+    ensures { specs.Applied balances.old balances.new result (specs.debited balances.old account amount) }
+{
+    if account >= balances.len() {
+        return Err(Error::UnknownAccount);
+    }
+    let before = balances[account];
+    if before < amount {
+        return Err(Error::InsufficientFunds);
+    }
+    balances[account] = before - amount;
+    Ok(())
+}
+
+fn credit(balances: &mut Vec<u64>, account: usize, amount: u64) -> Result<(), Error>
+    ensures { specs.Applied balances.old balances.new result (specs.credited balances.old account amount) }
+{
+    if account >= balances.len() {
+        return Err(Error::UnknownAccount);
+    }
+    let before = balances[account];
+    match before.checked_add(amount) {
+        Some(sum) => {
+            balances[account] = sum;
+            Ok(())
+        }
+        None => Err(Error::BalanceOverflow),
+    }
+}
+
+pub fn held(status: Status, amount: u64) -> u64
+    ensures { result ≡ specs.held status amount }
+{
+    match status {
+        Status::Initialized => 0,
+        Status::Funded => amount,
+        Status::Disputed => amount,
+        Status::Completed => 0,
+        Status::Cancelled => 0,
+    }
+}
+
+fn move_funds(balances: &mut Vec<u64>, deal: Deal, next: Status) -> Result<(), Error>
+    ensures { specs.Applied balances.old balances.new result (specs.moved balances.old deal next) }
+{
+    match next {
+        Status::Initialized => Ok(()),
+        Status::Funded => debit(balances, deal.buyer, deal.amount),
+        Status::Disputed => Ok(()),
+        Status::Completed => credit(balances, deal.seller, held(deal.status, deal.amount)),
+        Status::Cancelled => credit(balances, deal.buyer, held(deal.status, deal.amount)),
+    }
+}
+
+pub fn execute(ledger: &mut Ledger, request: Request) -> Result<(), Error>
+    ensures { specs.Applied ledger.old ledger.new result (specs.stepped ledger.old request) }
+{
+    if !request.signed {
+        return Err(Error::MissingSignature);
+    }
+    let deal = ledger.deal;
+    let next = match decide(deal, request.signer, request.action) {
+        Ok(next) => next,
+        Err(error) => return Err(error),
+    };
+    match move_funds(&mut ledger.balances, deal, next) {
+        Ok(()) => {
+            ledger.deal = Deal {
+                buyer: deal.buyer,
+                seller: deal.seller,
+                arbiter: deal.arbiter,
+                amount: deal.amount,
+                vault: held(next, deal.amount),
+                status: next,
+            };
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+pub fn pays(before: Status, next: Status) -> usize
+    ensures { result ≡ specs.pays before next }
+{
+    if is_live(before) && is_closed(next) { 1 } else { 0 }
+}
+
+fn is_live(status: Status) -> bool
+    ensures { result ≡ specs.is_live status }
+{
+    match status {
+        Status::Initialized => false,
+        Status::Funded => true,
+        Status::Disputed => true,
+        Status::Completed => false,
+        Status::Cancelled => false,
+    }
+}
+
+pub fn is_closed(status: Status) -> bool
+    ensures { result ≡ specs.is_closed status }
+{
+    match status {
+        Status::Initialized => false,
+        Status::Funded => false,
+        Status::Disputed => false,
+        Status::Completed => true,
+        Status::Cancelled => true,
+    }
+}
+
+pub fn execute_all(ledger: &mut Ledger, requests: &[Request]) -> usize
+    requires { specs.Backed ledger.old.deal }
+    ensures counts { result ≡ specs.payouts ledger.old requests.now }
+    ensures never_twice { result ≤ 1 }
+    ensures ends { ledger.new ≡ specs.after_all ledger.old requests.now }
+    ensures conserves { specs.supply ledger.new ≡ specs.supply ledger.old }
+{
+    let mut paid = 0;
+    for &request in requests {
+        let before = ledger.deal.status;
+        let _ = execute(ledger, request);
+        paid += pays(before, ledger.deal.status);
+    }
+    paid
+}
+
+pub fn open(buyer: usize, seller: usize, arbiter: usize, amount: u64) -> Option<Deal>
+    ensures { (deal : types.Deal) → result ≡ Some deal → specs.Backed deal }
+    ensures distinct { (deal : types.Deal) → result ≡ Some deal → specs.Distinct deal }
+{
+    if buyer == seller || buyer == arbiter || seller == arbiter || amount == 0 {
+        return None;
+    }
+    Some(Deal { buyer, seller, arbiter, amount, vault: 0, status: Status::Initialized })
+}

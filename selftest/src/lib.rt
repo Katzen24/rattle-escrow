@@ -1,0 +1,274 @@
+#![dialect(Rust)]
+
+use escrow::{Action, Error, Ledger, Request, Status, execute, is_closed, open, pays};
+
+const BUYER: usize = 0;
+const SELLER: usize = 1;
+const ARBITER: usize = 2;
+const OUTSIDER: usize = 3;
+const PRICE: u64 = 40;
+const DEPTH: u32 = 4;
+
+struct Report {
+    passed: u32,
+    failed: u32,
+}
+
+impl Report {
+    fn check(&mut self, name: &str, holds: bool) {
+        if holds {
+            self.passed += 1;
+            println!("test {name} ... ok");
+        } else {
+            self.failed += 1;
+            println!("test {name} ... FAILED");
+        }
+    }
+}
+
+struct Search {
+    requests: Vec<Request>,
+    sequences: u64,
+    executed: u64,
+    paid_twice: u64,
+    supply_changed: u64,
+    rejection_changed: u64,
+    closed_changed: u64,
+}
+
+fn by(signer: usize, action: Action) -> Request {
+    Request { signer, signed: true, action }
+}
+
+fn with_balances(buyer: u64, seller: u64) -> Ledger {
+    let Some(deal) = open(BUYER, SELLER, ARBITER, PRICE) else {
+        panic!("the three parties are distinct");
+    };
+    let mut balances = Vec::new();
+    balances.push(buyer);
+    balances.push(seller);
+    balances.push(0);
+    balances.push(7);
+    Ledger { balances, deal }
+}
+
+fn fresh() -> Ledger {
+    with_balances(100, 5)
+}
+
+fn funded() -> Ledger {
+    let mut ledger = fresh();
+    let _ = execute(&mut ledger, by(BUYER, Action::Deposit(PRICE)));
+    ledger
+}
+
+fn copy_of(ledger: &Ledger) -> Ledger {
+    Ledger { balances: ledger.balances.clone(), deal: ledger.deal }
+}
+
+fn status_code(status: Status) -> u8 {
+    match status {
+        Status::Initialized => 0,
+        Status::Funded => 1,
+        Status::Disputed => 2,
+        Status::Completed => 3,
+        Status::Cancelled => 4,
+    }
+}
+
+fn error_code(error: Error) -> u8 {
+    match error {
+        Error::MissingSignature => 0,
+        Error::InvalidTransition => 1,
+        Error::UnauthorizedSigner => 2,
+        Error::InvalidAmount => 3,
+        Error::AccountMismatch => 4,
+        Error::UnknownAccount => 5,
+        Error::InsufficientFunds => 6,
+        Error::BalanceOverflow => 7,
+    }
+}
+
+fn is_same(left: &Ledger, right: &Ledger) -> bool {
+    left.balances == right.balances
+        && left.deal.vault == right.deal.vault
+        && left.deal.amount == right.deal.amount
+        && left.deal.buyer == right.deal.buyer
+        && left.deal.seller == right.deal.seller
+        && left.deal.arbiter == right.deal.arbiter
+        && status_code(left.deal.status) == status_code(right.deal.status)
+}
+
+fn supply(ledger: &Ledger) -> u64 {
+    let mut sum = ledger.deal.vault;
+    for &balance in &ledger.balances {
+        sum += balance;
+    }
+    sum
+}
+
+fn rejects(mut ledger: Ledger, request: Request, expected: Error) -> bool {
+    let before = copy_of(&ledger);
+    match execute(&mut ledger, request) {
+        Ok(()) => false,
+        Err(error) => error_code(error) == error_code(expected) && is_same(&before, &ledger),
+    }
+}
+
+fn ends_as(ledger: &Ledger, status: Status, buyer: u64, seller: u64, vault: u64) -> bool {
+    status_code(ledger.deal.status) == status_code(status)
+        && ledger.balances[BUYER] == buyer
+        && ledger.balances[SELLER] == seller
+        && ledger.deal.vault == vault
+}
+
+fn scenarios(report: &mut Report) {
+    let mut ledger = funded();
+    report.check("deposit_moves_the_price_to_the_vault", ends_as(&ledger, Status::Funded, 60, 5, 40));
+    let _ = execute(&mut ledger, by(BUYER, Action::Release(SELLER)));
+    report.check("release_pays_the_seller", ends_as(&ledger, Status::Completed, 60, 45, 0));
+    report.check(
+        "second_release_is_rejected",
+        rejects(copy_of(&ledger), by(BUYER, Action::Release(SELLER)), Error::InvalidTransition),
+    );
+    report.check(
+        "refund_after_release_is_rejected",
+        rejects(copy_of(&ledger), by(ARBITER, Action::Cancel(BUYER)), Error::InvalidTransition),
+    );
+
+    let mut ledger = funded();
+    let _ = execute(&mut ledger, by(SELLER, Action::Cancel(BUYER)));
+    report.check("seller_refunds_the_buyer", ends_as(&ledger, Status::Cancelled, 100, 5, 0));
+
+    let mut ledger = funded();
+    let _ = execute(&mut ledger, by(SELLER, Action::Dispute));
+    report.check(
+        "buyer_cannot_release_during_a_dispute",
+        rejects(copy_of(&ledger), by(BUYER, Action::Release(SELLER)), Error::UnauthorizedSigner),
+    );
+    let _ = execute(&mut ledger, by(ARBITER, Action::Release(SELLER)));
+    report.check("arbiter_settles_a_dispute", ends_as(&ledger, Status::Completed, 60, 45, 0));
+
+    let mut ledger = fresh();
+    let _ = execute(&mut ledger, by(SELLER, Action::Cancel(BUYER)));
+    report.check("cancel_before_funding_moves_nothing", ends_as(&ledger, Status::Cancelled, 100, 5, 0));
+}
+
+fn attacks(report: &mut Report) {
+    let unsigned = Request { signer: BUYER, signed: false, action: Action::Release(SELLER) };
+    report.check("missing_signature_is_rejected", rejects(funded(), unsigned, Error::MissingSignature));
+    report.check(
+        "outsider_cannot_release",
+        rejects(funded(), by(OUTSIDER, Action::Release(OUTSIDER)), Error::UnauthorizedSigner),
+    );
+    report.check(
+        "swapped_destination_is_rejected",
+        rejects(funded(), by(BUYER, Action::Release(OUTSIDER)), Error::AccountMismatch),
+    );
+    report.check(
+        "redirected_refund_is_rejected",
+        rejects(funded(), by(SELLER, Action::Cancel(SELLER)), Error::AccountMismatch),
+    );
+    report.check(
+        "arbiter_has_no_power_without_a_dispute",
+        rejects(funded(), by(ARBITER, Action::Release(SELLER)), Error::UnauthorizedSigner),
+    );
+    report.check(
+        "buyer_cannot_cancel_a_funded_deal",
+        rejects(funded(), by(BUYER, Action::Cancel(BUYER)), Error::UnauthorizedSigner),
+    );
+    report.check(
+        "wrong_deposit_is_rejected",
+        rejects(fresh(), by(BUYER, Action::Deposit(PRICE + 1)), Error::InvalidAmount),
+    );
+    report.check(
+        "poor_buyer_cannot_deposit",
+        rejects(with_balances(PRICE - 1, 0), by(BUYER, Action::Deposit(PRICE)), Error::InsufficientFunds),
+    );
+
+    let mut rich = with_balances(PRICE, u64::MAX - PRICE + 1);
+    let _ = execute(&mut rich, by(BUYER, Action::Deposit(PRICE)));
+    report.check(
+        "overflowing_the_seller_is_rejected",
+        rejects(rich, by(BUYER, Action::Release(SELLER)), Error::BalanceOverflow),
+    );
+}
+
+fn openings(report: &mut Report) {
+    report.check("buyer_and_seller_must_differ", open(1, 1, 2, PRICE).is_none());
+    report.check("buyer_and_arbiter_must_differ", open(1, 2, 1, PRICE).is_none());
+    report.check("seller_and_arbiter_must_differ", open(1, 2, 2, PRICE).is_none());
+    report.check("zero_amount_is_refused", open(1, 2, 3, 0).is_none());
+}
+
+fn every_request() -> Vec<Request> {
+    let mut requests = Vec::new();
+    for signer in 0..4 {
+        requests.push(by(signer, Action::Deposit(PRICE)));
+        requests.push(by(signer, Action::Release(SELLER)));
+        requests.push(by(signer, Action::Release(OUTSIDER)));
+        requests.push(by(signer, Action::Cancel(BUYER)));
+        requests.push(by(signer, Action::Cancel(OUTSIDER)));
+        requests.push(by(signer, Action::Dispute));
+    }
+    requests.push(by(BUYER, Action::Deposit(PRICE + 1)));
+    requests.push(Request { signer: BUYER, signed: false, action: Action::Release(SELLER) });
+    requests
+}
+
+fn explore(search: &mut Search, ledger: &Ledger, paid: usize, left: u32) {
+    if left == 0 {
+        search.sequences += 1;
+        return;
+    }
+    for index in 0..search.requests.len() {
+        let mut next = copy_of(ledger);
+        let answer = execute(&mut next, search.requests[index]);
+        search.executed += 1;
+        let paid_now = paid + pays(ledger.deal.status, next.deal.status);
+        if paid_now > 1 {
+            search.paid_twice += 1;
+        }
+        if supply(&next) != supply(ledger) {
+            search.supply_changed += 1;
+        }
+        if answer.is_err() && !is_same(ledger, &next) {
+            search.rejection_changed += 1;
+        }
+        if is_closed(ledger.deal.status) && !is_same(ledger, &next) {
+            search.closed_changed += 1;
+        }
+        explore(search, &next, paid_now, left - 1);
+    }
+}
+
+fn exhaustive(report: &mut Report) {
+    let mut search = Search {
+        requests: every_request(),
+        sequences: 0,
+        executed: 0,
+        paid_twice: 0,
+        supply_changed: 0,
+        rejection_changed: 0,
+        closed_changed: 0,
+    };
+    explore(&mut search, &fresh(), 0, DEPTH);
+    println!(
+        "searched {} sequences of {DEPTH} requests, {} executions",
+        search.sequences, search.executed
+    );
+    report.check("no_sequence_pays_twice", search.paid_twice == 0);
+    report.check("no_sequence_changes_the_supply", search.supply_changed == 0);
+    report.check("no_rejection_changes_the_ledger", search.rejection_changed == 0);
+    report.check("no_closed_deal_changes", search.closed_changed == 0);
+}
+
+pub fn run() -> u8 {
+    let mut report = Report { passed: 0, failed: 0 };
+    scenarios(&mut report);
+    attacks(&mut report);
+    openings(&mut report);
+    exhaustive(&mut report);
+    println!("result: {} passed, {} failed", report.passed, report.failed);
+    if report.failed == 0 { 0 } else { 1 }
+}

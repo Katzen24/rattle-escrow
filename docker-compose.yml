@@ -1,0 +1,44 @@
+x-app: &app
+  build:
+    context: .
+    target: app
+  image: rattle-escrow:latest
+  restart: "no"
+
+services:
+  walkthrough:
+    <<: *app
+    command: ["walkthrough"]
+
+  tests:
+    <<: *app
+    command: ["test"]
+    depends_on:
+      walkthrough:
+        condition: service_completed_successfully
+
+  verify:
+    profiles: ["verify"]
+    build:
+      context: .
+      target: model
+    image: rattle-escrow-verify:latest
+    restart: "no"
+
+  compile:
+    profiles: ["compile"]
+    build:
+      context: .
+      target: model
+    image: rattle-escrow-verify:latest
+    restart: "no"
+    command: ["bash", "scripts/compile.sh"]
+    environment:
+      WORK: /work
+      JOBS: ${JOBS:-3}
+    volumes:
+      - ./dist:/app/dist
+      - rattle-steps:/work
+
+volumes:
+  rattle-steps:

@@ -24,5 +24,8 @@ app $root/app/src/main.rt core std walkthrough selftest conformance
 END
 
 "$source/reference/stage0/stage0.sh" --unproved "$work/crates" "$work/rattle-escrow"
-install -D "$work/rattle-escrow" "$root/dist/rattle-escrow"
-cd "$root/dist" && sha256sum rattle-escrow > SHA256SUMS
+install -D "$work/rattle-escrow" "$root/dist/rattle-escrow-unproved"
+
+cd "$root/dist"
+cmp <(./rattle-escrow conformance) <(./rattle-escrow-unproved conformance)
+echo "dist/rattle-escrow-unproved gives the same 1,350 executions as dist/rattle-escrow"

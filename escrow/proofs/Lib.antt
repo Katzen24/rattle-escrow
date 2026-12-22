@@ -1,0 +1,43 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.escrow.crate.needs use
+    credit-returns-then-account-len-goal, debit-returns-then-account-len-goal, execute_all-loop-request-preserved-goal,
+    execute_all-overflow_add-paid-goal, execute_all-returns-clause-never_twice-goal
+from Rattle.escrow.crate.proofs.Safety use applied_is_after, never_twice, stays_backed, supply_stays
+from Rattle.escrow.specs use Backed, supply
+from native.List use get_elem?-eq-none
+from std.List use [], ◌∷◌
+from std.Path use ap, subst, sym, ◌∙◌
+pub mod Safety
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+pub debit-returns-then-account-len {𝓁} : debit-returns-then-account-len-goal {𝓁}
+debit-returns-then-account-len known =
+    grind_qf (get_elem?-eq-none known.args.balances.old {n = known.args.account} grind_qf)
+
+pub credit-returns-then-account-len {𝓁} : credit-returns-then-account-len-goal {𝓁}
+credit-returns-then-account-len known =
+    grind_qf (get_elem?-eq-none known.args.balances.old {n = known.args.account} grind_qf)
+
+pub execute_all-returns-clause-never_twice {𝓁} : execute_all-returns-clause-never_twice-goal {𝓁}
+execute_all-returns-clause-never_twice known =
+    grind_qf (never_twice known.args.ledger.old known.args.requests.now known.requires)
+
+pub execute_all-overflow_add-paid {𝓁} : execute_all-overflow_add-paid-goal {𝓁}
+execute_all-overflow_add-paid known =
+    grind_qf (
+      never_twice known.args.ledger.old known.args.requests.now known.requires,
+      applied_is_after known.loop-request.ledger known.borrow-execute.new known.in-Some.field-0.now known.execute.result known.execute.ensures.value)
+
+pub execute_all-loop-request-preserved {𝓁} : execute_all-loop-request-preserved-goal {𝓁}
+execute_all-loop-request-preserved known =
+    let before = known.loop-request.ledger in
+    let request = known.in-Some.field-0.now in
+    let backed = known.loop-request.invariant.0 in
+    let step = applied_is_after before known.borrow-execute.new request known.execute.result known.execute.ensures.value in
+    (
+      subst (λ it. Backed it.deal) (sym step) (stays_backed before request backed),
+      grind_qf step,
+      grind_qf step,
+      ap supply step ∙ supply_stays before (request ∷ []) backed ∙ known.loop-request.invariant.3)

@@ -1,0 +1,16 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌+◌
+from Rattle.escrow.crate.given use execute_all-given
+from Rattle.escrow.specs use Backed, after_all, payouts, supply
+from std.Path use ◌≡◌
+
+abbrev pub execute_all {𝓁} : execute_all-given {𝓁, _}
+execute_all = record {
+  loop-request = λ now.
+      Backed now.ledger.old.deal
+      × (now.paid + payouts now.ledger.old now.request-iterator ≡ payouts now.args.ledger.old now.args.requests.now)
+      × (after_all now.ledger.old now.request-iterator ≡ after_all now.args.ledger.old now.args.requests.now)
+      × (supply now.ledger.old ≡ supply now.args.ledger.old);
+}

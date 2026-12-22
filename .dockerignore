@@ -2,3 +2,5 @@
 .github/
 docs/
 *.zip
+build
+dist/rattle-escrow-unproved

@@ -1,6 +1,6 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌, ◌^◌
 from Rattle.escrow.specs use
-    Backed, after, after_all, after_cancel, after_deposit, after_dispute, after_release, check, credited, debited, decided, edge, held, kept, moved, pays, payouts, settled, stepped,
+    Applied, Backed, after, after_all, after_cancel, after_deposit, after_dispute, after_release, check, credited, debited, decided, edge, held, kept, moved, pays, payouts, settled, stepped,
     supply, then, total
 from Rattle.escrow.types use
     Action, BalanceOverflow, Cancel, Cancelled, Completed, Deal, Deposit, Dispute, Disputed, Error, Funded, Initialized, InsufficientFunds, Ledger, MissingSignature,
@@ -241,3 +241,12 @@ refund_needs_authority deal signer to = by_status deal.status
     by_status Disputed done = (grind_qf, inr (inr (refl, grind_qf)))
     by_status Completed done = absurd cc
     by_status Cancelled done = absurd cc
+
+pub applied_is_after : (before next : Ledger) (request : Request) (result : Result (Unit {0}) Error)
+    → Applied before next result (stepped before request)
+    → next ≡ after before request
+applied_is_after before next request result = by_result (stepped before request)
+  where
+    by_result : (expected : Result Ledger Error) → Applied before next result expected → next ≡ kept before expected
+    by_result (Ok _) applied = applied.1
+    by_result (Err _) applied = applied.1

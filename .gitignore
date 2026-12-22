@@ -3,3 +3,5 @@
 /bazel-*
 .idea/
 .vscode/
+dist/rattle-escrow-unproved
+/build/
